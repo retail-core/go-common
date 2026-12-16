@@ -25,6 +25,8 @@ type Config struct {
 	Logger *zap.Logger
 	// StartupTimeout bounds how long Connect keeps retrying. Defaults to 30s.
 	StartupTimeout time.Duration
+	// DeadLetterExchange receives messages that fail permanently. Defaults to "<Name>.dlx".
+	DeadLetterExchange string
 }
 
 // Client owns one RabbitMQ connection and keeps it alive until Close.
@@ -55,6 +57,9 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 	}
 	if cfg.StartupTimeout <= 0 {
 		cfg.StartupTimeout = defaultStartupTimeout
+	}
+	if cfg.DeadLetterExchange == "" {
+		cfg.DeadLetterExchange = cfg.Name + ".dlx"
 	}
 
 	c := &Client{cfg: cfg, log: cfg.Logger.With(zap.String("component", "mq"))}
