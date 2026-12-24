@@ -1,6 +1,6 @@
 module github.com/retail-core/go-common
 
-go 1.25
+go 1.27
 
 require (
 	github.com/rabbitmq/amqp091-go v1.17.0
