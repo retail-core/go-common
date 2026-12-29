@@ -121,7 +121,12 @@ func connect(t *testing.T, b *broker) *Client {
 
 func runConsumer(t *testing.T, c *Client, q Queue, h Handler) *Consumer {
 	t.Helper()
-	cons, err := NewConsumer(c, ConsumerConfig{Queue: q, Handler: h})
+	return runConsumerWith(t, c, ConsumerConfig{Queue: q, Handler: h})
+}
+
+func runConsumerWith(t *testing.T, c *Client, cfg ConsumerConfig) *Consumer {
+	t.Helper()
+	cons, err := NewConsumer(c, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,4 +282,66 @@ func TestIntegrationRebuildsTopologyAfterBrokerWipe(t *testing.T) {
 	})
 	publishEventually(t, p, q.RoutingKeys[0], `after wipe`)
 	expectBody(t, got, `after wipe`)
+}
+
+func TestIntegrationFailingMessageIsDeadLetteredAndNextOneRuns(t *testing.T) {
+	b := startBroker(t)
+	c := connect(t, b)
+	q := testTopology("exhausted")
+
+	got := make(chan string, 1)
+	runConsumerWith(t, c, ConsumerConfig{
+		Queue:        q,
+		MaxRetryTime: 5 * time.Second,
+		Handler: func(_ context.Context, d Delivery) error {
+			if string(d.Body) == "stuck" {
+				return errors.New("always fails")
+			}
+			got <- string(d.Body)
+			return nil
+		},
+	})
+	p := newPublisher(t, c, q.Exchange)
+	publishEventually(t, p, q.RoutingKeys[0], "stuck")
+	publishEventually(t, p, q.RoutingKeys[0], "next")
+
+	expectBody(t, got, "next")
+	eventually(t, 10*time.Second, "message in dead-letter queue", func() bool {
+		return b.messagesIn(q.deadLetterName()) == 1
+	})
+}
+
+// A worker waiting to retry must not hold up the reconnect, and the message must survive.
+func TestIntegrationRetryingMessageSurvivesLostConnection(t *testing.T) {
+	b := startBroker(t)
+	c := connect(t, b)
+	q := testTopology("retry-lost-connection")
+
+	attempts := make(chan bool, 100)
+	runConsumer(t, c, q, func(_ context.Context, d Delivery) error {
+		attempts <- d.Redelivered
+		if d.Redelivered {
+			return nil
+		}
+		return errors.New("db down")
+	})
+	publishEventually(t, newPublisher(t, c, q.Exchange), q.RoutingKeys[0], "keep me")
+
+	// After the sixth attempt the worker waits at least 15s.
+	for range 6 {
+		<-attempts
+	}
+	docker(t, "exec", b.name, "rabbitmqctl", "close_all_connections", "test")
+
+	select {
+	case redelivered := <-attempts:
+		if !redelivered {
+			t.Fatal("the old worker kept retrying after its connection was lost")
+		}
+	case <-time.After(12 * time.Second):
+		t.Fatal("message was not redelivered while the old worker waited")
+	}
+	if n := b.messagesIn(q.deadLetterName()); n != 0 {
+		t.Fatalf("%d messages dead-lettered, want 0", n)
+	}
 }
