@@ -7,7 +7,7 @@ Shared Go packages for Oja services.
 | `mq` | Self-healing RabbitMQ client: reconnects, re-declares topology, retries and dead-letters |
 
 ```bash
-go get github.com/retail-core/go-common@v0.1.0
+go get github.com/retail-core/go-common@v0.2.0
 ```
 
 ## mq
@@ -30,11 +30,15 @@ See [`mq/example_test.go`](mq/example_test.go) for a complete, compiled example.
 |---|---|
 | `nil` | Acked |
 | `mq.Permanent(err)` | Sent to `<queue>.dlq` |
-| any other error | Requeued and retried after 3s |
+| any other error | Retried with backoff (1s → 30s) for `MaxRetryTime`, then sent to `<queue>.dlq` |
 | panic | Sent to `<queue>.dlq`; the service keeps running |
 
 Return `mq.Permanent` for anything that can never succeed, such as invalid JSON.
-Other errors are retried with no limit.
+
+A message being retried keeps its worker, so with one worker the queue stays in order and
+waits for it, up to `ConsumerConfig.MaxRetryTime` (default 10 minutes). The limit starts
+again if the service restarts or loses RabbitMQ. Dead-lettered messages can be replayed
+once the cause is fixed.
 
 ### Dead-letter naming
 

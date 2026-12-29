@@ -14,11 +14,15 @@ import (
 
 const (
 	handlerTimeout = 30 * time.Second
-	retryDelay     = 3 * time.Second
+
+	defaultMaxRetryTime = 10 * time.Minute
+	// RabbitMQ closes the channel when a message stays unacked for 30 minutes (its
+	// default consumer_timeout), so retrying has to end well before that.
+	maxRetryTimeLimit = 25 * time.Minute
 )
 
 // ErrPermanent marks a message that can never succeed, such as a malformed payload.
-// Permanent failures go to the dead-letter queue; any other error is retried.
+// Permanent failures go to the dead-letter queue at once; any other error is retried first.
 var ErrPermanent = errors.New("mq: permanent failure")
 
 func Permanent(err error) error { return fmt.Errorf("%w: %w", ErrPermanent, err) }
@@ -26,7 +30,7 @@ func Permanent(err error) error { return fmt.Errorf("%w: %w", ErrPermanent, err)
 type Delivery = amqp.Delivery
 
 // Handler processes one message. Return nil to ack, Permanent(err) to dead-letter,
-// or any other error to retry.
+// or any other error to retry until ConsumerConfig.MaxRetryTime runs out.
 type Handler func(ctx context.Context, d Delivery) error
 
 type ConsumerConfig struct {
@@ -34,14 +38,16 @@ type ConsumerConfig struct {
 	Handler Handler
 	// Workers is how many messages are processed at once. Defaults to 1, which preserves order.
 	Workers int
+	// MaxRetryTime is how long a failing message is retried before it is dead-lettered.
+	// Its worker waits with it, which keeps messages in order. Defaults to 10 minutes.
+	MaxRetryTime time.Duration
 }
 
 type Consumer struct {
-	client     *Client
-	cfg        ConsumerConfig
-	log        *zap.Logger
-	retryDelay time.Duration
-	consuming  atomic.Bool
+	client    *Client
+	cfg       ConsumerConfig
+	log       *zap.Logger
+	consuming atomic.Bool
 }
 
 func NewConsumer(c *Client, cfg ConsumerConfig) (*Consumer, error) {
@@ -54,11 +60,16 @@ func NewConsumer(c *Client, cfg ConsumerConfig) (*Consumer, error) {
 	if cfg.Workers <= 0 {
 		cfg.Workers = 1
 	}
+	if cfg.MaxRetryTime == 0 {
+		cfg.MaxRetryTime = defaultMaxRetryTime
+	}
+	if cfg.MaxRetryTime < 0 || cfg.MaxRetryTime > maxRetryTimeLimit {
+		return nil, fmt.Errorf("mq: ConsumerConfig.MaxRetryTime must be between 0 and %v, got %v", maxRetryTimeLimit, cfg.MaxRetryTime)
+	}
 	return &Consumer{
-		client:     c,
-		cfg:        cfg,
-		log:        c.log.With(zap.String("queue", cfg.Queue.Name)),
-		retryDelay: retryDelay,
+		client: c,
+		cfg:    cfg,
+		log:    c.log.With(zap.String("queue", cfg.Queue.Name)),
 	}, nil
 }
 
@@ -114,14 +125,19 @@ func (c *Consumer) session(ctx context.Context) (started bool, err error) {
 	defer c.consuming.Store(false)
 	c.log.Info("consumer started", zap.Int("workers", c.cfg.Workers))
 
-	stop := make(chan struct{})
-	defer close(stop)
+	// Retrying ends on shutdown, and when the channel is lost: RabbitMQ then redelivers
+	// the message, so a worker still waiting would only delay the restart.
+	retryCtx, stopRetrying := context.WithCancel(ctx)
+	defer stopRetrying()
+	closed := ch.NotifyClose(make(chan *amqp.Error, 1))
 	go func() {
 		select {
 		case <-ctx.Done():
 			// Stop new deliveries; messages already received still finish and are acked.
 			_ = ch.Cancel(tag, false)
-		case <-stop:
+		case <-closed:
+			stopRetrying()
+		case <-retryCtx.Done():
 		}
 	}()
 
@@ -131,7 +147,7 @@ func (c *Consumer) session(ctx context.Context) (started bool, err error) {
 		go func() {
 			defer wg.Done()
 			for d := range deliveries {
-				c.handle(ctx, d)
+				c.handle(retryCtx, d)
 			}
 		}()
 	}
@@ -143,40 +159,62 @@ func (c *Consumer) session(ctx context.Context) (started bool, err error) {
 	return true, errors.New("mq: delivery channel closed")
 }
 
+// handle runs the handler until d succeeds, fails permanently or has been retried for
+// MaxRetryTime, then settles it. Cancelling ctx stops the retrying and requeues d.
 func (c *Consumer) handle(ctx context.Context, d Delivery) {
-	// In-flight messages finish even during shutdown, so detach from ctx cancellation.
-	hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), handlerTimeout)
-	defer cancel()
-
 	log := c.log.With(
 		zap.String("message_id", d.MessageId),
 		zap.String("routing_key", d.RoutingKey),
 		zap.Bool("redelivered", d.Redelivered),
 	)
 
-	err := c.safeHandle(hctx, d)
-	switch {
-	case err == nil:
-		if e := d.Ack(false); e != nil {
-			log.Error("ack failed", zap.Error(e))
+	start := time.Now()
+	backoff := initialBackoff
+	for attempt := 1; ; attempt++ {
+		err := c.attempt(ctx, d)
+		if err == nil {
+			if e := d.Ack(false); e != nil {
+				log.Error("ack failed", zap.Error(e))
+			}
+			return
+		}
+		if errors.Is(err, ErrPermanent) {
+			log.Error("message sent to dead-letter queue", zap.Error(err), zap.Int("attempt", attempt))
+			c.nack(log, d, false)
+			return
 		}
 
-	case errors.Is(err, ErrPermanent):
-		log.Error("message sent to dead-letter queue", zap.Error(err))
-		if e := d.Nack(false, false); e != nil {
-			log.Error("nack failed", zap.Error(e))
+		wait := jitter(backoff)
+		if time.Since(start)+wait > c.cfg.MaxRetryTime {
+			log.Error("message still failing, sent to dead-letter queue",
+				zap.Error(err), zap.Int("attempt", attempt), zap.Duration("retried_for", time.Since(start)))
+			c.nack(log, d, false)
+			return
 		}
 
-	default:
-		log.Warn("message failed, will retry", zap.Error(err))
-		// Pause so a failing message doesn't spin; skipped during shutdown.
+		log.Warn("message failed, will retry",
+			zap.Error(err), zap.Int("attempt", attempt), zap.Duration("retry_in", wait))
 		select {
 		case <-ctx.Done():
-		case <-time.After(c.retryDelay):
+			c.nack(log, d, true)
+			return
+		case <-time.After(wait):
 		}
-		if e := d.Nack(false, true); e != nil {
-			log.Error("nack failed", zap.Error(e))
-		}
+		backoff = nextBackoff(backoff)
+	}
+}
+
+func (c *Consumer) attempt(ctx context.Context, d Delivery) error {
+	// In-flight messages finish even during shutdown, so detach from ctx cancellation.
+	hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), handlerTimeout)
+	defer cancel()
+	return c.safeHandle(hctx, d)
+}
+
+func (c *Consumer) nack(log *zap.Logger, d Delivery, requeue bool) {
+	// On a closed channel there is nothing to nack: RabbitMQ has already requeued the message.
+	if err := d.Nack(false, requeue); err != nil && !errors.Is(err, amqp.ErrClosed) {
+		log.Error("nack failed", zap.Error(err))
 	}
 }
 
